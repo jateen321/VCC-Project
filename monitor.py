@@ -1,20 +1,19 @@
-import threading
 import time
 import json
 import socket
-# import logging
-from collections import defaultdict, deque, Counter
+from collections import deque, defaultdict
 from scapy.all import sniff, IP, TCP, UDP
+import threading
 
+AGENT_VM_IP = "10.128.0.4" # CHANGE THIS TO YOUR AGENT AI IP
 log_file = "monitor_log.jsonl"
 SESSION_FILE = "session_log.csv"
-INTRUSION_ALERTS = []
+alert_file = "intrusion_alerts.jsonl"
+INTRUSION_ALERTS = deque(maxlen=20)
 lock = threading.Lock()
 
-# logging.basicConfig(filename="monitor_events.log", level=logging.INFO)
-
 TIME_WINDOW = 2
-BATCH_SIZE = 10
+BATCH_SIZE = 20
 
 recent_connections = defaultdict(deque)
 recent_services = defaultdict(deque)
@@ -22,7 +21,7 @@ recent_services_per_src = defaultdict(lambda: deque(maxlen=100))
 dst_host_conn = defaultdict(deque)
 dst_host_srv_conn = defaultdict(deque)
 
-feature_batch = []  # store batch of 10 features
+feature_batch = []
 
 def read_login_status(ip):
     try:
@@ -34,34 +33,26 @@ def read_login_status(ip):
     except:
         return 0, 0
 
-def ask_agent_batch_prediction():
+def ask_agent_batch_prediction(batch_features):
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.connect(("localhost", 5555))
-            sock.sendall(b"BATCH_REQUEST")  # Simple trigger
-            response = sock.recv(1024).decode()
+            sock.connect((AGENT_VM_IP, 5000))  # Replace AGENT_VM_IP with actual IP
+            message = json.dumps(batch_features).encode()
+            sock.sendall(message)
+            sock.shutdown(socket.SHUT_WR)  # Let the agent know no more data is coming
+            response = sock.recv(4096).decode()
             return json.loads(response)
     except Exception as e:
-        print(f"[Monitor] Agent unreachable: {e}")
-        return {"prediction": 0}
+        print(f"[Monitor] Agent connection failed: {e}")
+        return {"prediction": "normal"}
 
-def infer_service(port):
-    return {80: "http", 21: "ftp", 22: "ssh", 23: "telnet", 53: "dns"}.get(port, "other")
-
-def get_tcp_flag(flags):
-    if flags == 0x02:
-        return "S0"
-    elif flags == 0x12:
-        return "SF"
-    elif flags == 0x04:
-        return "REJ"
-    return "OTH"
 
 def process_packet(packet):
     global feature_batch
+
     if IP not in packet:
         return
-    # print("A packet sniffed...")
+
     ip_layer = packet[IP]
     now = time.time()
     src_ip, dst_ip = ip_layer.src, ip_layer.dst
@@ -72,11 +63,11 @@ def process_packet(packet):
 
     if TCP in packet:
         tcp_layer = packet[TCP]
-        service = infer_service(tcp_layer.dport)
-        flag = get_tcp_flag(tcp_layer.flags)
+        flag = "S0" if tcp_layer.flags == 0x02 else "SF" if tcp_layer.flags == 0x12 else "REJ" if tcp_layer.flags == 0x04 else "OTH"
+        service = {80: "http", 21: "ftp", 22: "ssh", 23: "telnet", 53: "dns"}.get(tcp_layer.dport, "other")
     elif UDP in packet:
         udp_layer = packet[UDP]
-        service = infer_service(udp_layer.dport)
+        service = {53: "dns"}.get(udp_layer.dport, "other")
 
     recent_connections[src_ip].append(now)
     recent_services[dst_ip].append(now)
@@ -99,11 +90,11 @@ def process_packet(packet):
 
     if TCP in packet:
         src_port, dst_port = packet[TCP].sport, packet[TCP].dport
-        if dst_port in (8080,80):
+        if dst_port in (8080, 80):
             src_bytes, dst_bytes = byte_len, 0
-        elif src_port in (8080,80):
+        elif src_port in (8080, 80):
             src_bytes, dst_bytes = 0, byte_len
-
+    
     num_failed_logins, logged_in = read_login_status(src_ip)
 
     features = {
@@ -131,16 +122,19 @@ def process_packet(packet):
     with open(log_file, "a") as f:
         f.write(json.dumps(features) + "\n")
 
-    feature_batch.append((time.time(), src_ip))
+    feature_batch.append((time.time(), src_ip, features))
 
     if len(feature_batch) >= BATCH_SIZE:
-        # print("Requesting intrusion detection...")
-        response = ask_agent_batch_prediction()
-        prediction = response.get("prediction", 0)
-        if prediction == 1:
+        timestamps, ips, features_only = zip(*feature_batch)
+        result = ask_agent_batch_prediction(list(features_only))
+        prediction = result.get("prediction", "normal")
+        if prediction:
             with lock:
-                for ts, ip in feature_batch:
-                    INTRUSION_ALERTS.append((ts, ip))
+                for ts, ip in zip(timestamps, ips):
+                    alert = {"timestamp": ts, "src_ip": ip, "attack_type": prediction}
+                    INTRUSION_ALERTS.append(alert)
+                    with open(alert_file, "a") as af:
+                        af.write(json.dumps(alert) + "\n")
         feature_batch = []
 
 def start_monitor():
